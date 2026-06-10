@@ -1,12 +1,17 @@
 package scan
 
 import (
+	"embed"
 	"encoding/json"
+	"io/fs"
+	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 )
+
+//go:embed web/*
+var embeddedWeb embed.FS
 
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -68,6 +73,9 @@ func (a *App) handleMatches(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()}, http.StatusInternalServerError)
 		return
 	}
+	if items == nil {
+		items = []MatchedEvent{}
+	}
 	writeJSON(w, map[string]any{"matches": items}, http.StatusOK)
 }
 
@@ -76,6 +84,9 @@ func (a *App) handleWatchlist(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, map[string]string{"error": err.Error()}, http.StatusInternalServerError)
 		return
+	}
+	if items == nil {
+		items = []WatchItem{}
 	}
 	writeJSON(w, map[string]any{"watchlist": items}, http.StatusOK)
 }
@@ -86,6 +97,9 @@ func (a *App) handleOpportunities(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()}, http.StatusInternalServerError)
 		return
 	}
+	if items == nil {
+		items = []Opportunity{}
+	}
 	writeJSON(w, map[string]any{"opportunities": items}, http.StatusOK)
 }
 
@@ -94,17 +108,20 @@ func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "index.html"
 	}
-	path = filepath.Clean(path)
-	if strings.HasPrefix(path, "..") {
+	sub, _ := fs.Sub(embeddedWeb, "web")
+	if _, err := fs.Stat(sub, path); err != nil {
+		path = "index.html"
+	}
+	body, err := fs.ReadFile(sub, path)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	fullPath := filepath.Join("web", path)
-	if _, err := os.Stat(fullPath); err != nil {
-		http.NotFound(w, r)
-		return
+	if contentType := mime.TypeByExtension(filepath.Ext(path)); contentType != "" {
+		w.Header().Set("Content-Type", contentType)
 	}
-	http.ServeFile(w, r, fullPath)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(body)
 }
 
 func writeJSON(w http.ResponseWriter, payload any, status int) {

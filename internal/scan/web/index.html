@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Scan SureBet</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">Raybet / Stake</p>
+          <h1>扫水监控台</h1>
+        </div>
+        <div class="actions">
+          <button id="reloadAssets">加载标准 JSON</button>
+          <button id="collect">采集当前比赛</button>
+          <button id="rebuild" class="primary">重建扫描</button>
+        </div>
+      </section>
+      <section class="metrics" id="metrics"></section>
+      <section class="grid">
+        <div class="panel span-2">
+          <div class="panel-head"><h2>扫水机会</h2><span id="oppCount">0</span></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>比赛</th><th>盘口</th><th>Raybet</th><th>Stake</th><th>Edge</th><th>金额</th></tr></thead>
+              <tbody id="opportunities"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>匹配比赛</h2><span id="matchCount">0</span></div>
+          <div id="matches" class="list"></div>
+        </div>
+        <div class="panel span-3">
+          <div class="panel-head"><h2>赔率更新 Watchlist</h2><span id="watchCount">0</span></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>比赛</th><th>对冲组</th><th>Scope</th><th>Line</th><th>Raybet Ref</th><th>Stake Ref</th></tr></thead>
+              <tbody id="watchlist"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
