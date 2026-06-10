@@ -1,0 +1,17 @@
+/.DS_Store
+/scan
+/bin/
+/dist/
+/tmp/
+
+# Runtime data and local exports.
+/data/*.db
+/data/*.db-*
+/data/*.sqlite
+/data/*.sqlite-*
+/data/*.json
+
+# Local environment overrides.
+.env
+.env.*
+
