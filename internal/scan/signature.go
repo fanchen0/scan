@@ -11,11 +11,12 @@ import (
 )
 
 var (
-	nonNameChars = regexp.MustCompile(`[^a-z0-9\p{Han}]+`)
-	lineRe       = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
-	mapRe        = regexp.MustCompile(`(?i)^map\s*(\d+)$|^map(\d+)$`)
-	roundRe      = regexp.MustCompile(`(?i)^round\s*(\d+)$|^round(\d+)$`)
-	rScopeRe     = regexp.MustCompile(`(?i)^r(\d+)$`)
+	nonNameChars       = regexp.MustCompile(`[^a-z0-9\p{Han}]+`)
+	gameTokenNonWordRe = regexp.MustCompile(`[^a-z0-9]+`)
+	lineRe             = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
+	mapRe              = regexp.MustCompile(`(?i)^map\s*(\d+)$|^map(\d+)$`)
+	roundRe            = regexp.MustCompile(`(?i)^round\s*(\d+)$|^round(\d+)$`)
+	rScopeRe           = regexp.MustCompile(`(?i)^r(\d+)$`)
 )
 
 type gameEntry struct {
@@ -62,7 +63,7 @@ func NormalizeGameType(value string) string {
 func gameToken(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.ReplaceAll(value, "two", "2")
-	return regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(value, "")
+	return gameTokenNonWordRe.ReplaceAllString(value, "")
 }
 
 func NormalizeName(value string) string {
@@ -423,7 +424,12 @@ func ApplyTemplate(raw RawMarket, template ProviderSignatureMapping) RawMarket {
 	raw.StandardMarketID = template.StandardMarketID
 	raw.StandardMarketOptionID = template.StandardMarketOptionID
 	if template.Market != nil && template.Option != nil {
-		raw.LineKey = ExtractLineKey(template.Market.LinePolicy, raw)
+		raw.StandardBetType = strings.ToLower(strings.TrimSpace(template.Market.BetType))
+		if raw.StandardBetType == "handicap" {
+			raw.LineKey = ExtractHandicapLineKey(template.Market.LinePolicy, raw)
+		} else {
+			raw.LineKey = ExtractLineKey(template.Market.LinePolicy, raw)
+		}
 		raw.StandardLabel = strings.TrimSpace(template.Market.DisplayName + " / " + template.Option.DisplayName)
 	} else {
 		raw.LineKey = ExtractLineKey("", raw)
@@ -450,6 +456,13 @@ func SelectionKey(raw RawMarket) string {
 		value = raw.RawOptionSignature
 	}
 	return kind + ":" + value
+}
+
+func ExtractHandicapLineKey(policy string, raw RawMarket) string {
+	if line := lastLineInText(raw.DisplayMarket); line != "" {
+		return normalizeLine(line)
+	}
+	return ExtractLineKey(policy, raw)
 }
 
 func ExtractLineKey(policy string, raw RawMarket) string {
@@ -482,6 +495,14 @@ func normalizeLine(value string) string {
 		return m
 	}
 	return NormalizeName(value)
+}
+
+func lastLineInText(value string) string {
+	matches := lineRe.FindAllString(value, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	return matches[len(matches)-1]
 }
 
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }

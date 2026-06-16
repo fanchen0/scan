@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"log"
+	"math"
 	"net/http"
-	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -52,21 +49,31 @@ func (h *EventHub) Publish(kind string, payload any) {
 }
 
 type RaybetWSSClient struct {
-	cfg    Config
-	store  *Store
-	events *EventHub
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	status string
-	watch  []WatchItem
+	cfg                 Config
+	onOdds              func(RawMarket)
+	onEvent             func(OddsUpdateEvent)
+	mu                  sync.Mutex
+	cancel              context.CancelFunc
+	conn                *websocket.Conn
+	status              string
+	watch               []WatchItem
+	lastMessageAt       time.Time
+	totalMessages       int64
+	publishOddsMessages int64
+	publishOddsRecords  int64
+	watchlistHitRecords int64
+	changedRecords      int64
+	lastPublishOddsAt   time.Time
+	lastPublishSample   []RaybetWSSOddsSample
+	lastWatchOdds       map[string]float64
 }
 
-func NewRaybetWSSClient(cfg Config, store *Store, events *EventHub) *RaybetWSSClient {
+func NewRaybetWSSClient(cfg Config, onOdds func(RawMarket), onEvent func(OddsUpdateEvent)) *RaybetWSSClient {
 	status := "not_configured"
 	if cfg.RaybetWSSURL != "" {
 		status = "idle"
 	}
-	return &RaybetWSSClient{cfg: cfg, store: store, events: events, status: status}
+	return &RaybetWSSClient{cfg: cfg, onOdds: onOdds, onEvent: onEvent, status: status}
 }
 
 func (c *RaybetWSSClient) Status() string {
@@ -75,13 +82,48 @@ func (c *RaybetWSSClient) Status() string {
 	return c.status
 }
 
-func (c *RaybetWSSClient) UpdateWatchlist(watch []WatchItem) {
+func (c *RaybetWSSClient) LastMessageAt() time.Time {
 	c.mu.Lock()
-	c.watch = watch
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.lastMessageAt
+}
+
+func (c *RaybetWSSClient) Stats() RaybetWSSStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return RaybetWSSStats{
+		TotalMessages:       c.totalMessages,
+		PublishOddsMessages: c.publishOddsMessages,
+		PublishOddsRecords:  c.publishOddsRecords,
+		WatchlistHitRecords: c.watchlistHitRecords,
+		ChangedRecords:      c.changedRecords,
+		LastPublishOddsAt:   c.lastPublishOddsAt,
+		LastPublishSample:   append([]RaybetWSSOddsSample(nil), c.lastPublishSample...),
+	}
+}
+
+func (c *RaybetWSSClient) UpdateWatchlist(watch []WatchItem) {
 	if c.cfg.RaybetWSSURL == "" {
+		c.mu.Lock()
+		c.watch = watch
+		c.seedLastWatchOddsLocked(watch)
+		c.status = "not_configured"
+		c.mu.Unlock()
 		return
 	}
+	if !hasRaybetWatch(watch) {
+		c.Stop()
+		c.mu.Lock()
+		c.watch = watch
+		c.seedLastWatchOddsLocked(watch)
+		c.status = "idle"
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Lock()
+	c.watch = watch
+	c.seedLastWatchOddsLocked(watch)
+	c.mu.Unlock()
 	c.Stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
@@ -97,6 +139,10 @@ func (c *RaybetWSSClient) Stop() {
 		c.cancel()
 		c.cancel = nil
 	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+	}
 	if c.cfg.RaybetWSSURL != "" {
 		c.status = "stopped"
 	}
@@ -104,87 +150,159 @@ func (c *RaybetWSSClient) Stop() {
 }
 
 func (c *RaybetWSSClient) run(ctx context.Context) {
+	backoff := 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		c.setStatus("connecting")
+		err := c.runOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			c.setStatus("error: " + err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (c *RaybetWSSClient) runOnce(ctx context.Context) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.cfg.RaybetWSSURL, nil)
 	if err != nil {
-		c.mu.Lock()
-		c.status = "error: " + err.Error()
-		c.mu.Unlock()
-		return
+		return err
 	}
 	defer conn.Close()
 	c.mu.Lock()
-	c.status = "connected"
-	watch := append([]WatchItem(nil), c.watch...)
+	c.conn = conn
 	c.mu.Unlock()
-	for _, msg := range c.subscriptionMessages(watch) {
-		if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-			log.Printf("raybet subscribe: %v", err)
+	defer func() {
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
 		}
-	}
-	if c.cfg.RaybetWSSPingSeconds > 0 {
-		go func() {
-			ticker := time.NewTicker(time.Duration(c.cfg.RaybetWSSPingSeconds) * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					_ = conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(3*time.Second))
-				}
-			}
-		}()
+		c.mu.Unlock()
+	}()
+	c.setStatus("connected")
+	if err := conn.WriteMessage(websocket.TextMessage, raybetHandshakeMessage()); err != nil {
+		return err
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		default:
 		}
 		_, body, err := conn.ReadMessage()
 		if err != nil {
-			c.mu.Lock()
-			c.status = "error: " + err.Error()
-			c.mu.Unlock()
-			return
+			return err
+		}
+		c.markMessage()
+		if bytes.Equal(body, []byte("#1")) {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte("#2")); err != nil {
+				return err
+			}
+			continue
+		}
+		if raybetMessageRID(body) == 1 {
+			if err := conn.WriteMessage(websocket.TextMessage, raybetSubscribeMatchMessage()); err != nil {
+				return err
+			}
+			continue
+		}
+		if raybetMessageRID(body) == 2 {
+			c.setStatus("subscribed")
+			continue
 		}
 		for _, market := range c.parseRaybetMessage(body) {
-			_ = c.store.SaveLiveMarket(market)
-			c.events.Publish("odds", market)
+			if c.onOdds != nil {
+				c.onOdds(market)
+			}
 		}
 	}
 }
 
-func (c *RaybetWSSClient) subscriptionMessages(watch []WatchItem) [][]byte {
-	byMatch := map[string][]string{}
+func (c *RaybetWSSClient) setStatus(status string) {
+	c.mu.Lock()
+	c.status = status
+	c.mu.Unlock()
+}
+
+func (c *RaybetWSSClient) markMessage() {
+	c.mu.Lock()
+	c.totalMessages++
+	c.lastMessageAt = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *RaybetWSSClient) seedLastWatchOddsLocked(watch []WatchItem) {
+	c.lastWatchOdds = map[string]float64{}
 	for _, item := range watch {
 		if item.Raybet == nil {
 			continue
 		}
-		byMatch[item.Raybet.ProviderMatchID] = append(byMatch[item.Raybet.ProviderMatchID], item.Raybet.RuntimeRef)
+		key := item.Raybet.ProviderMatchID + "::" + item.Raybet.RuntimeRef
+		c.lastWatchOdds[key] = item.Raybet.Odds
 	}
-	var messages [][]byte
-	for matchID, refs := range byMatch {
-		sort.Strings(refs)
-		var quoted []string
-		for _, ref := range refs {
-			quoted = append(quoted, strconv.Quote(ref))
+}
+
+func hasRaybetWatch(watch []WatchItem) bool {
+	for _, item := range watch {
+		if item.Raybet != nil {
+			return true
 		}
-		msg := strings.ReplaceAll(c.cfg.RaybetWSSSubscribeTpl, "{{match_id}}", matchID)
-		msg = strings.ReplaceAll(msg, "{{odds_ids}}", strings.Join(quoted, ","))
-		messages = append(messages, []byte(msg))
 	}
-	return messages
+	return false
+}
+
+func raybetHandshakeMessage() []byte {
+	return []byte(`{"event":"#handshake","data":{"authToken":null},"cid":1}`)
+}
+
+func raybetSubscribeMatchMessage() []byte {
+	return []byte(`{"event":"#subscribe","data":{"channel":"match"},"cid":2}`)
+}
+
+func raybetMessageRID(body []byte) int {
+	var msg struct {
+		RID int `json:"rid"`
+	}
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return 0
+	}
+	return msg.RID
 }
 
 func (c *RaybetWSSClient) parseRaybetMessage(body []byte) []RawMarket {
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	var envelope struct {
+		Event string `json:"event"`
+		Data  struct {
+			Channel string `json:"channel"`
+			Data    struct {
+				Source string           `json:"source"`
+				Odds   []map[string]any `json:"odds"`
+			} `json:"data"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil
 	}
-	records := flattenPayload(payload)
+	if envelope.Event != "#publish" || envelope.Data.Channel != "match" || envelope.Data.Data.Source != "odds" {
+		return nil
+	}
+	records := envelope.Data.Data.Odds
 	c.mu.Lock()
 	watch := append([]WatchItem(nil), c.watch...)
+	if c.lastWatchOdds == nil {
+		c.seedLastWatchOddsLocked(watch)
+	}
 	c.mu.Unlock()
 	byRef := map[string]RawMarket{}
 	for _, item := range watch {
@@ -193,23 +311,153 @@ func (c *RaybetWSSClient) parseRaybetMessage(body []byte) []RawMarket {
 		}
 	}
 	var out []RawMarket
+	var sample []RaybetWSSOddsSample
+	var events []OddsUpdateEvent
+	var hitCount int64
+	var changedCount int64
 	for _, record := range records {
 		matchID := firstNonEmpty(textAny(record["match_id"]), textAny(record["matchId"]))
 		ref := firstNonEmpty(textAny(record["odds_id"]), textAny(record["oddsId"]), textAny(record["id"]))
-		if base, ok := byRef[matchID+"::"+ref]; ok {
-			if odds := asFloat(firstNonEmptyAny(record["odds"], record["price"])); odds > 0 {
+		key := matchID + "::" + ref
+		status := textAny(record["status"])
+		lastUpdate := textAny(record["last_update"])
+		minStake, maxStake := raybetBetLimits(record)
+		base, hit := byRef[key]
+		parsedOdds := raybetWSSDecimalOdds(record, base)
+		odds := parsedOdds.Odds
+		previousOdds := 0.0
+		changed := false
+		if hit {
+			hitCount++
+			c.mu.Lock()
+			previous, known := c.lastWatchOdds[key]
+			previousOdds = previous
+			if parsedOdds.OK && (!known || previous != odds) {
+				changed = true
+				changedCount++
+			}
+			if parsedOdds.OK {
+				c.lastWatchOdds[key] = odds
+			}
+			c.mu.Unlock()
+		}
+		if len(sample) < 20 {
+			sample = append(sample, RaybetWSSOddsSample{
+				MatchID:      matchID,
+				OddsID:       ref,
+				Odds:         odds,
+				Status:       status,
+				LastUpdate:   lastUpdate,
+				WatchlistHit: hit,
+				Changed:      changed,
+			})
+		}
+		unavailable := parsedOdds.Invalid || (status != "" && !isAvailableStatus(status))
+		if hit {
+			if changed || unavailable {
+				events = append(events, OddsUpdateEvent{
+					Provider:        "raybet",
+					Source:          "wss",
+					ProviderMatchID: matchID,
+					RuntimeRef:      ref,
+					Odds:            odds,
+					PreviousOdds:    previousOdds,
+					Status:          status,
+					LastUpdate:      lastUpdate,
+					WatchlistHit:    true,
+					Changed:         changed,
+					ReceivedAt:      time.Now(),
+				})
+			}
+			if parsedOdds.OK {
 				base.Odds = odds
 			}
-			if status := textAny(record["status"]); status != "" {
+			if status != "" {
 				base.Status = status
-				base.Available = status == "1" || strings.EqualFold(status, "active")
+				base.Available = isAvailableStatus(status)
 			}
-			base.Available = base.Available && base.Odds > 1
+			if lastUpdate != "" {
+				base.LastUpdate = lastUpdate
+			}
+			if minStake > 0 {
+				base.MinStake = minStake
+			}
+			if maxStake > 0 {
+				base.MaxStake = maxStake
+			}
+			if base.LimitCurrency == "" {
+				base.LimitCurrency = raybetLimitCurrency(base.MinStake, base.MaxStake)
+			}
+			base.Available = base.Available && isValidDecimalOdds(base.Odds)
 			base.UpdatedAt = time.Now()
-			out = append(out, base)
+			if changed && !unavailable {
+				out = append(out, base)
+			}
+		}
+	}
+	c.recordPublishOdds(len(records), hitCount, changedCount, sample)
+	if c.onEvent != nil {
+		for _, event := range events {
+			c.onEvent(event)
 		}
 	}
 	return out
+}
+
+type raybetWSSOddsValue struct {
+	Odds    float64
+	OK      bool
+	Invalid bool
+}
+
+func raybetWSSDecimalOdds(record map[string]any, base RawMarket) raybetWSSOddsValue {
+	var invalid bool
+	for _, key := range []string{"price", "decimal_odds", "decimalOdds", "odds_price", "oddsPrice", "bet_odds", "betOdds"} {
+		candidate := raybetWSSCandidateOdds(record[key], base)
+		if candidate.OK {
+			return candidate
+		}
+		invalid = invalid || candidate.Invalid
+	}
+	candidate := raybetWSSCandidateOdds(record["odds"], base)
+	if candidate.OK {
+		return candidate
+	}
+	candidate.Invalid = candidate.Invalid || invalid
+	return candidate
+}
+
+func raybetWSSCandidateOdds(raw any, base RawMarket) raybetWSSOddsValue {
+	if textAny(raw) == "" {
+		return raybetWSSOddsValue{}
+	}
+	odds := asFloat(raw)
+	if !isValidDecimalOdds(odds) {
+		return raybetWSSOddsValue{Odds: odds, Invalid: true}
+	}
+	if raybetWSSValueLooksLikeLine(odds, base) {
+		return raybetWSSOddsValue{Odds: odds}
+	}
+	return raybetWSSOddsValue{Odds: odds, OK: true}
+}
+
+func raybetWSSValueLooksLikeLine(odds float64, base RawMarket) bool {
+	line, ok := parseLineKey(base.LineKey)
+	if !ok {
+		return false
+	}
+	return math.Abs(math.Abs(odds)-math.Abs(line)) < 0.000001
+}
+
+func (c *RaybetWSSClient) recordPublishOdds(recordCount int, hitCount int64, changedCount int64, sample []RaybetWSSOddsSample) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.publishOddsMessages++
+	c.publishOddsRecords += int64(recordCount)
+	c.watchlistHitRecords += hitCount
+	c.changedRecords += changedCount
+	c.lastPublishOddsAt = time.Now()
+	c.lastPublishSample = append([]RaybetWSSOddsSample(nil), sample...)
 }
 
 func flattenPayload(payload any) []map[string]any {
@@ -237,22 +485,33 @@ func flattenPayload(payload any) []map[string]any {
 }
 
 type StakePoller struct {
-	cfg       Config
-	collector Collector
-	store     *Store
-	events    *EventHub
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	status    string
-	watch     []WatchItem
+	cfg        Config
+	collector  Collector
+	onOdds     func(RawMarket)
+	onEvent    func(OddsUpdateEvent)
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	status     string
+	watch      []WatchItem
+	lastStake  map[string]RawMarket
+	lastPollAt time.Time
 }
 
-func NewStakePoller(cfg Config, collector Collector, store *Store, events *EventHub) *StakePoller {
+type StakePollStats struct {
+	Watchlist   int
+	Fixtures    int
+	Matches     int
+	Changed     int
+	Unavailable int
+	Error       string
+}
+
+func NewStakePoller(cfg Config, collector Collector, onOdds func(RawMarket), onEvent func(OddsUpdateEvent)) *StakePoller {
 	status := "ready"
 	if cfg.StakeAPIKey == "" && cfg.FixtureStakeJSON == "" {
 		status = "missing_api_key"
 	}
-	return &StakePoller{cfg: cfg, collector: collector, store: store, events: events, status: status}
+	return &StakePoller{cfg: cfg, collector: collector, onOdds: onOdds, onEvent: onEvent, status: status}
 }
 
 func (p *StakePoller) Status() string {
@@ -261,15 +520,54 @@ func (p *StakePoller) Status() string {
 	return p.status
 }
 
-func (p *StakePoller) UpdateWatchlist(watch []WatchItem) {
+func (p *StakePoller) LastPollAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastPollAt
+}
+
+func (p *StakePoller) SetWatchlist(watch []WatchItem) {
 	p.Stop()
+	p.setWatchlistState(watch)
+}
+
+func (p *StakePoller) UpdateWatchlist(watch []WatchItem) {
+	p.UpdateWatchlistWithInterval(watch, p.cfg.StakePollSeconds)
+}
+
+func (p *StakePoller) UpdateWatchlistWithInterval(watch []WatchItem, intervalSeconds int) {
+	p.Stop()
+	if !p.setWatchlistState(watch) {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.cancel = cancel
+	p.mu.Unlock()
+	go p.run(ctx, intervalSeconds)
+}
+
+func (p *StakePoller) setWatchlistState(watch []WatchItem) bool {
+	if p.cfg.StakeAPIKey == "" && p.cfg.FixtureStakeJSON == "" {
+		p.mu.Lock()
+		p.watch = watch
+		p.status = "missing_api_key"
+		p.mu.Unlock()
+		return false
+	}
+	if !hasStakeWatch(watch) {
+		p.mu.Lock()
+		p.watch = watch
+		p.status = "idle"
+		p.mu.Unlock()
+		return false
+	}
 	p.mu.Lock()
 	p.watch = watch
-	ctx, cancel := context.WithCancel(context.Background())
-	p.cancel = cancel
+	p.lastStake = stakeWatchState(watch)
 	p.status = "polling"
 	p.mu.Unlock()
-	go p.run(ctx)
+	return true
 }
 
 func (p *StakePoller) Stop() {
@@ -281,8 +579,8 @@ func (p *StakePoller) Stop() {
 	p.mu.Unlock()
 }
 
-func (p *StakePoller) run(ctx context.Context) {
-	interval := time.Duration(max(1, p.cfg.StakePollSeconds)) * time.Second
+func (p *StakePoller) run(ctx context.Context, intervalSeconds int) {
+	interval := time.Duration(max(1, intervalSeconds)) * time.Second
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -295,30 +593,49 @@ func (p *StakePoller) run(ctx context.Context) {
 	}
 }
 
-func (p *StakePoller) pollOnce(ctx context.Context) {
+func (p *StakePoller) PollOnce(ctx context.Context) StakePollStats {
+	return p.pollOnce(ctx)
+}
+
+func (p *StakePoller) pollOnce(ctx context.Context) StakePollStats {
 	p.mu.Lock()
 	watch := append([]WatchItem(nil), p.watch...)
+	lastStake := make(map[string]RawMarket, len(p.lastStake))
+	for key, item := range p.lastStake {
+		lastStake[key] = item
+	}
 	p.mu.Unlock()
+	stats := StakePollStats{Watchlist: len(watch)}
 	fixtureSet := map[string]bool{}
 	for _, item := range watch {
 		if item.Stake != nil {
-			fixtureSet[item.Stake.ProviderMatchID] = true
+			fixtureSet[stakeFixtureLookupKey(*item.Stake)] = true
 		}
 	}
 	var fixtureIDs []string
 	for id := range fixtureSet {
 		fixtureIDs = append(fixtureIDs, id)
 	}
+	stats.Fixtures = len(fixtureIDs)
 	if len(fixtureIDs) == 0 {
-		return
+		return stats
 	}
 	matches, err := p.collector.RefreshStakeFixtures(ctx, fixtureIDs, nilSafeAssets())
 	if err != nil {
-		p.mu.Lock()
-		p.status = "error: " + err.Error()
-		p.mu.Unlock()
-		return
+		stats.Error = err.Error()
+		if len(matches) == 0 {
+			p.mu.Lock()
+			if hasStakeWatch(p.watch) {
+				p.status = "error: " + err.Error()
+			} else {
+				p.status = "idle"
+			}
+			p.lastPollAt = time.Now()
+			p.mu.Unlock()
+			return stats
+		}
 	}
+	stats.Matches = len(matches)
 	wanted := map[string]RawMarket{}
 	for _, item := range watch {
 		if item.Stake != nil {
@@ -326,20 +643,106 @@ func (p *StakePoller) pollOnce(ctx context.Context) {
 		}
 	}
 	for _, match := range matches {
+		if !isRawMatchPrematch(match, time.Now(), scanStartBuffer) {
+			continue
+		}
 		for _, market := range match.Markets {
 			if base, ok := wanted[market.ProviderMatchID+"::"+market.RuntimeRef]; ok {
+				key := market.ProviderMatchID + "::" + market.RuntimeRef
+				previous := base
+				if item, ok := lastStake[key]; ok {
+					previous = item
+				}
+				changed := marketChanged(previous, market)
+				unavailable := !market.Available || !isValidDecimalOdds(market.Odds) || (market.Status != "" && !isAvailableStatus(market.Status))
+				if changed {
+					stats.Changed++
+				}
+				if unavailable {
+					stats.Unavailable++
+				}
+				if (changed || unavailable) && p.onEvent != nil {
+					p.onEvent(OddsUpdateEvent{
+						Provider:        "stake",
+						Source:          "http_poll",
+						ProviderMatchID: market.ProviderMatchID,
+						RuntimeRef:      market.RuntimeRef,
+						Odds:            market.Odds,
+						PreviousOdds:    previous.Odds,
+						Status:          market.Status,
+						LastUpdate:      market.LastUpdate,
+						WatchlistHit:    true,
+						Changed:         changed,
+						ReceivedAt:      time.Now(),
+					})
+				}
+				stateMarket := market
+				stateMarket.UpdatedAt = time.Now()
+				p.mu.Lock()
+				if p.lastStake == nil {
+					p.lastStake = map[string]RawMarket{}
+				}
+				p.lastStake[key] = stateMarket
+				p.mu.Unlock()
+				lastStake[key] = stateMarket
+				if unavailable {
+					continue
+				}
 				base.Odds = market.Odds
 				base.Available = market.Available
 				base.Status = market.Status
+				base.LastUpdate = market.LastUpdate
 				base.UpdatedAt = time.Now()
-				_ = p.store.SaveLiveMarket(base)
-				p.events.Publish("odds", base)
+				if changed && p.onOdds != nil {
+					p.onOdds(base)
+				}
 			}
 		}
 	}
 	p.mu.Lock()
-	p.status = "polling"
+	if hasStakeWatch(p.watch) {
+		if stats.Error != "" {
+			p.status = "warning: " + stats.Error
+		} else {
+			p.status = "polling"
+		}
+	} else {
+		p.status = "idle"
+	}
+	p.lastPollAt = time.Now()
 	p.mu.Unlock()
+	return stats
+}
+
+func hasStakeWatch(watch []WatchItem) bool {
+	for _, item := range watch {
+		if item.Stake != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func stakeWatchState(watch []WatchItem) map[string]RawMarket {
+	state := map[string]RawMarket{}
+	for _, item := range watch {
+		if item.Stake == nil {
+			continue
+		}
+		state[item.Stake.ProviderMatchID+"::"+item.Stake.RuntimeRef] = *item.Stake
+	}
+	return state
+}
+
+func marketChanged(previous, current RawMarket) bool {
+	return previous.Odds != current.Odds || previous.Status != current.Status || previous.Available != current.Available
+}
+
+func stakeFixtureLookupKey(market RawMarket) string {
+	if market.ProviderMatchSlug != "" {
+		return market.ProviderMatchSlug
+	}
+	return market.ProviderMatchID
 }
 
 func nilSafeAssets() *AssetIndex {
